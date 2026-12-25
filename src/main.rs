@@ -225,8 +225,33 @@ fn resolve_google_credentials(
     (email, aas_token, auth_token)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Decoding Google Play protobuf responses recurses once per level of message
+    // nesting, and popular apps can return deeply nested listings. On Windows the
+    // main thread only gets a 1 MiB stack (and musl uses 128 KiB), which some apps
+    // overflow. Run the async runtime on a dedicated thread with a larger stack;
+    // cap it at 8 MiB on 32-bit targets to avoid exhausting virtual address space.
+    #[cfg(target_pointer_width = "64")]
+    const STACK_SIZE: usize = 64 * 1024 * 1024;
+    #[cfg(not(target_pointer_width = "64"))]
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+    let main_thread = std::thread::Builder::new()
+        .name("apkeep-main".to_string())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_SIZE)
+                .build()
+                .expect("failed to build tokio runtime")
+                .block_on(run());
+        })
+        .expect("failed to spawn main worker thread");
+    main_thread.join().expect("main worker thread panicked");
+}
+
+async fn run() {
     let usage = {
         cli::app().render_usage()
     };
