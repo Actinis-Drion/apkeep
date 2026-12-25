@@ -20,7 +20,7 @@ fn http_headers(options: &HashMap<&str, &str>) -> HeaderMap {
     headers.insert("x-sv", sdk_header(options));
     let arch = match options.get("arch"){
         Some(arch) => {
-            arch.split(";").collect::<Vec<_>>().join(",")
+            arch.split(";").map(|a| a.trim()).collect::<Vec<_>>().join(", ")
         },
         None => "arm64-v8a,armeabi-v7a,armeabi,x86,x86_64".to_string()
     };
@@ -280,6 +280,13 @@ mod tests {
         assert_eq!(sdk_header(&options(&[])), "29");
         assert_eq!(sdk_header(&options(&[("sdk", "36")])), "36");
         assert_eq!(http_headers(&options(&[("sdk", "36")]))["x-sv"], "36");
+    }
+
+    #[test]
+    fn arch_header_joins_multiple_abis_with_comma_space() {
+        assert_eq!(http_headers(&options(&[("arch", "x86;x86_64")]))["x-abis"], "x86, x86_64");
+        assert_eq!(http_headers(&options(&[("arch", "x86; x86_64")]))["x-abis"], "x86, x86_64");
+        assert_eq!(http_headers(&options(&[("arch", "arm64-v8a")]))["x-abis"], "arm64-v8a");
     }
 
     #[test]
