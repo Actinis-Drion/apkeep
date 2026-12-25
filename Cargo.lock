@@ -2368,8 +2368,6 @@ dependencies = [
 [[package]]
 name = "tokio-dl-stream-to-disk"
 version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19ac851ad6e71515d1cd67fd10c208f6bb7a6dceccecc838155f08e2eb885a62"
 dependencies = [
  "bytes",
  "futures-util",
