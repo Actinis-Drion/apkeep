@@ -87,7 +87,19 @@ A full list of options:
 * `include_dex_metadata`: when set to `1` or `true`, attempts to download the DexMetadata (dm) file for an app, which contains the apps' cloud profile
 * `include_additional_files`: when set to `1` or `true`, attempts to download any [additional `obb` expansion files](https://developer.android.com/google/play/expansion-files) for the app
 
-If you prefer not to provide your credentials on the command line, you can specify them in a config file named `apkeep.ini`. This config file may have to be created, and must be located in the user config directory under the subpath `apkeep`. Usually on Linux systems this will be `~/.config/apkeep/apkeep.ini`. In this file specify your email and token:
+If you prefer not to provide your credentials on the command line, you can pass them via environment variables:
+
+```shell
+export GOOGLE_EMAIL="someone@gmail.com"
+export GOOGLE_AAS_TOKEN="some_aas_token"
+# OR use GOOGLE_AUTH_TOKEN instead of GOOGLE_AAS_TOKEN:
+# export GOOGLE_AUTH_TOKEN="ya29.a0..."
+apkeep -a com.instagram.android -d google-play .
+```
+
+Empty environment variables are ignored. When both `GOOGLE_AAS_TOKEN` and `GOOGLE_AUTH_TOKEN` are set, `GOOGLE_AAS_TOKEN` takes precedence. Credential precedence is: CLI flags > environment variables > `apkeep.ini` > interactive prompt.
+
+Alternatively, you can specify them in a config file named `apkeep.ini`. This config file may have to be created, and must be located in the user config directory under the subpath `apkeep`. Usually on Linux systems this will be `~/.config/apkeep/apkeep.ini`. In this file specify your email and token:
 
 ```ini
 [google]

@@ -187,6 +187,44 @@ fn load_config(ini_file: Option<PathBuf>) -> Result<Ini, Box<dyn Error>> {
     Ok(conf)
 }
 
+fn non_empty_env_with(get_env: impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    get_env(name).filter(|v| !v.is_empty())
+}
+
+fn resolve_google_credentials(
+    mut email: Option<String>,
+    mut aas_token: Option<String>,
+    mut auth_token: Option<String>,
+    get_env: impl Fn(&str) -> Option<String>,
+    load_ini: impl FnOnce() -> Option<Ini>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if email.is_none() {
+        email = non_empty_env_with(&get_env, "GOOGLE_EMAIL");
+    }
+    if aas_token.is_none() && auth_token.is_none() {
+        aas_token = non_empty_env_with(&get_env, "GOOGLE_AAS_TOKEN");
+        if aas_token.is_none() {
+            auth_token = non_empty_env_with(&get_env, "GOOGLE_AUTH_TOKEN");
+        }
+    }
+
+    if email.is_none() || (aas_token.is_none() && auth_token.is_none()) {
+        if let Some(conf) = load_ini() {
+            if email.is_none() {
+                email = conf.get("google", "email").filter(|v| !v.is_empty());
+            }
+            if aas_token.is_none() && auth_token.is_none() {
+                aas_token = conf.get("google", "aas_token").filter(|v| !v.is_empty());
+                if aas_token.is_none() {
+                    auth_token = conf.get("google", "auth_token").filter(|v| !v.is_empty());
+                }
+            }
+        }
+    }
+
+    (email, aas_token, auth_token)
+}
+
 #[tokio::main]
 async fn main() {
     let usage = {
@@ -299,7 +337,10 @@ async fn main() {
                 ).await;
             }
             DownloadSource::GooglePlay => {
-                let mut email = matches.get_one::<String>("google_email").map(|v| v.to_string());
+                let email = matches
+                    .get_one::<String>("google_email")
+                    .map(|v| v.to_string())
+                    .or_else(|| non_empty_env_with(|k| std::env::var(k).ok(), "GOOGLE_EMAIL"));
 
                 if email.is_some() && oauth_token.is_some() {
                     google_play::request_aas_token(
@@ -308,8 +349,8 @@ async fn main() {
                         options,
                     ).await;
                 } else {
-                    let mut aas_token = matches.get_one::<String>("google_aas_token").map(|v| v.to_string());
-                    let mut auth_token = matches.get_one::<String>("google_auth_token").map(|v| v.to_string());
+                    let aas_token = matches.get_one::<String>("google_aas_token").map(|v| v.to_string());
+                    let auth_token = matches.get_one::<String>("google_auth_token").map(|v| v.to_string());
                     let accept_tos = match matches.get_one::<bool>("google_accept_tos") {
                         Some(true) => true,
                         _ => false,
@@ -327,19 +368,13 @@ async fn main() {
                         }
                     });
 
-                    if email.is_none() || (aas_token.is_none() && auth_token.is_none()) {
-                        if let Ok(conf) = load_config(ini_file) {
-                            if email.is_none() {
-                                email = conf.get("google", "email");
-                            }
-                            if aas_token.is_none() && auth_token.is_none() {
-                                aas_token = conf.get("google", "aas_token");
-                                if aas_token.is_none() {
-                                    auth_token = conf.get("google", "auth_token");
-                                }
-                            }
-                        }
-                    }
+                    let (mut email, mut aas_token, mut auth_token) = resolve_google_credentials(
+                        email,
+                        aas_token,
+                        auth_token,
+                        |k| std::env::var(k).ok(),
+                        || load_config(ini_file).ok(),
+                    );
 
                     if email.is_none() {
                         let mut prompt_email = String::new();
@@ -386,5 +421,152 @@ async fn main() {
                 ).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    fn ini_from(email: Option<&str>, aas: Option<&str>, auth: Option<&str>) -> Ini {
+        let mut conf = Ini::new();
+        let mut content = String::from("[google]\n");
+        if let Some(v) = email {
+            content.push_str(&format!("email = {}\n", v));
+        }
+        if let Some(v) = aas {
+            content.push_str(&format!("aas_token = {}\n", v));
+        }
+        if let Some(v) = auth {
+            content.push_str(&format!("auth_token = {}\n", v));
+        }
+        conf.read(content).unwrap();
+        conf
+    }
+
+    #[test]
+    fn cli_args_take_precedence_over_env_and_ini() {
+        let env = env_from(&[
+            ("GOOGLE_EMAIL", "env@example.com"),
+            ("GOOGLE_AAS_TOKEN", "env_aas"),
+            ("GOOGLE_AUTH_TOKEN", "env_auth"),
+        ]);
+        let res = resolve_google_credentials(
+            Some("cli@example.com".to_string()),
+            None,
+            Some("cli_auth".to_string()),
+            env,
+            || panic!("ini should not be loaded when CLI supplies credentials"),
+        );
+        assert_eq!(
+            res,
+            (
+                Some("cli@example.com".to_string()),
+                None,
+                Some("cli_auth".to_string()),
+            )
+        );
+    }
+
+    #[test]
+    fn env_vars_take_precedence_over_ini() {
+        let env = env_from(&[
+            ("GOOGLE_EMAIL", "env@example.com"),
+            ("GOOGLE_AAS_TOKEN", "env_aas"),
+        ]);
+        let res = resolve_google_credentials(None, None, None, env, || {
+            panic!("ini should not be loaded when env supplies credentials")
+        });
+        assert_eq!(
+            res,
+            (
+                Some("env@example.com".to_string()),
+                Some("env_aas".to_string()),
+                None,
+            )
+        );
+
+        let env_auth = env_from(&[
+            ("GOOGLE_EMAIL", "env@example.com"),
+            ("GOOGLE_AUTH_TOKEN", "env_auth"),
+        ]);
+        let res_auth = resolve_google_credentials(None, None, None, env_auth, || {
+            Some(ini_from(
+                Some("ini@example.com"),
+                Some("ini_aas"),
+                Some("ini_auth"),
+            ))
+        });
+        assert_eq!(
+            res_auth,
+            (
+                Some("env@example.com".to_string()),
+                None,
+                Some("env_auth".to_string()),
+            )
+        );
+    }
+
+    #[test]
+    fn empty_env_vars_fall_back_to_ini() {
+        let env = env_from(&[
+            ("GOOGLE_EMAIL", ""),
+            ("GOOGLE_AAS_TOKEN", ""),
+            ("GOOGLE_AUTH_TOKEN", ""),
+        ]);
+        let res = resolve_google_credentials(None, None, None, env, || {
+            Some(ini_from(Some("ini@example.com"), Some("ini_aas"), None))
+        });
+        assert_eq!(
+            res,
+            (
+                Some("ini@example.com".to_string()),
+                Some("ini_aas".to_string()),
+                None,
+            )
+        );
+    }
+
+    #[test]
+    fn aas_token_env_wins_over_auth_token_env() {
+        let env = env_from(&[
+            ("GOOGLE_EMAIL", "env@example.com"),
+            ("GOOGLE_AAS_TOKEN", "env_aas"),
+            ("GOOGLE_AUTH_TOKEN", "env_auth"),
+        ]);
+        let res = resolve_google_credentials(None, None, None, env, || None);
+        assert_eq!(
+            res,
+            (
+                Some("env@example.com".to_string()),
+                Some("env_aas".to_string()),
+                None,
+            )
+        );
+    }
+
+    #[test]
+    fn partial_env_vars_combine_with_ini() {
+        let env = env_from(&[("GOOGLE_EMAIL", "env@example.com")]);
+        let res = resolve_google_credentials(None, None, None, env, || {
+            Some(ini_from(Some("ini@example.com"), None, Some("ini_auth")))
+        });
+        assert_eq!(
+            res,
+            (
+                Some("env@example.com".to_string()),
+                None,
+                Some("ini_auth".to_string()),
+            )
+        );
     }
 }
