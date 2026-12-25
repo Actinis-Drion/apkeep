@@ -99,39 +99,10 @@ impl AsyncDownload {
     /// Arguments:
     /// * `cb` - An optional callback for reporting information about the download asynchronously.
     /// The callback takes the position of the current download, in bytes.
+    /// A returned `Ok` means that the whole file is written.  After an error during the download
+    /// there is no file, so that the download can be tried again.
     pub async fn download(&mut self, cb: &Option<Box<dyn Fn(u64) -> ()>>) -> Result<(), TDSTDError> {
-        if self.response_stream.is_none() {
-            self.get_non_consumable().await.map_err(|_| TDSTDError::new(TDSTDErrorKind::InvalidResponse))?;
-        }
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let fname = self.dst_path.join(self.fname.clone());
-        if fname.is_file() {
-            return Err(TDSTDError::new(TDSTDErrorKind::FileExists));
-        }
-
-        if self.dst_path.is_dir() {
-            let mut http_async_reader = StreamReader::new(self.response_stream.take().unwrap());
-
-            let mut dest = tokio::fs::File::create(fname).await?;
-            let mut buf = [0; 8 * 1024];
-            let mut num_bytes_total = 0;
-            loop {
-                let num_bytes = http_async_reader.read(&mut buf).await?;
-                if let Some(ref cb) = cb {
-                    num_bytes_total += num_bytes;
-                    cb(num_bytes_total.try_into().unwrap());
-                }
-                if num_bytes > 0 {
-                    dest.write(&mut buf[0..num_bytes]).await?;
-                } else {
-                    break;
-                }
-            }
-            Ok(())
-        } else {
-            Err(TDSTDError::new(TDSTDErrorKind::DirectoryMissing))
-        }
+        self.write_to_file(cb, |_| {}).await
     }
 
     #[cfg(feature="sha256sum")]
@@ -142,36 +113,52 @@ impl AsyncDownload {
     /// * `cb` - An optional callback for reporting information about the download asynchronously.
     /// The callback takes the position of the current download, in bytes.
     pub async fn download_and_return_sha256sum(&mut self, cb: &Option<Box<dyn Fn(u64) -> ()>>) -> Result<Vec<u8>, TDSTDError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut hasher = Sha256::new();
+        self.write_to_file(cb, |data| hasher.update(data)).await?;
+        Ok(hasher.finalize().to_vec())
+    }
+
+    async fn write_to_file(&mut self, cb: &Option<Box<dyn Fn(u64) -> ()>>, on_data: impl FnMut(&[u8])) -> Result<(), TDSTDError> {
+        if self.response_stream.is_none() {
+            self.get_non_consumable().await.map_err(|_| TDSTDError::new(TDSTDErrorKind::InvalidResponse))?;
+        }
 
         let fname = self.dst_path.join(self.fname.clone());
         if fname.is_file() {
             return Err(TDSTDError::new(TDSTDErrorKind::FileExists));
         }
-
-        if self.dst_path.is_dir() {
-            let mut http_async_reader = StreamReader::new(self.response_stream.take().unwrap());
-
-            let mut dest = tokio::fs::File::create(fname).await?;
-            let mut buf = [0; 8 * 1024];
-            let mut num_bytes_total = 0;
-            let mut hasher = Sha256::new();
-            loop {
-                let num_bytes = http_async_reader.read(&mut buf).await?;
-                if let Some(ref cb) = cb {
-                    num_bytes_total += num_bytes;
-                    cb(num_bytes_total.try_into().unwrap());
-                }
-                if num_bytes > 0 {
-                    dest.write(&mut buf[0..num_bytes]).await?;
-                    hasher.update(&buf[0..num_bytes]);
-                } else {
-                    break;
-                }
-            }
-            Ok(hasher.finalize().to_vec())
-        } else {
-            Err(TDSTDError::new(TDSTDErrorKind::DirectoryMissing))
+        if !self.dst_path.is_dir() {
+            return Err(TDSTDError::new(TDSTDErrorKind::DirectoryMissing));
         }
+
+        let response_stream = self.response_stream.take().unwrap();
+        let dest = tokio::fs::File::create(&fname).await?;
+        let result = copy(response_stream, dest, cb, on_data).await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&fname).await;
+        }
+        Ok(result?)
     }
+}
+
+async fn copy(response_stream: Box<S>, mut dest: tokio::fs::File, cb: &Option<Box<dyn Fn(u64) -> ()>>, mut on_data: impl FnMut(&[u8])) -> Result<(), IOError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut http_async_reader = StreamReader::new(response_stream);
+    let mut buf = [0; 8 * 1024];
+    let mut num_bytes_total = 0;
+    loop {
+        let num_bytes = http_async_reader.read(&mut buf).await?;
+        if let Some(ref cb) = cb {
+            num_bytes_total += num_bytes;
+            cb(num_bytes_total.try_into().unwrap());
+        }
+        if num_bytes == 0 {
+            break;
+        }
+        dest.write_all(&buf[0..num_bytes]).await?;
+        on_data(&buf[0..num_bytes]);
+    }
+    // A write to a tokio file goes on in the background after it returns.
+    dest.flush().await
 }

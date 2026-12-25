@@ -656,8 +656,7 @@ fn get_signed_data_from_cert_file(signature_block_file: PathBuf) -> Result<Signe
     }
 }
 
-/// Downloads `url` into memory. `AsyncDownload` returns before its last write reaches the file,
-/// so a file read straight after its download can come up short.
+/// Downloads `url` into memory.
 async fn download_to_memory(url: &str, name: &str, mp: Rc<MultiProgress>) -> Result<Vec<u8>, Box<dyn Error>> {
     let response = reqwest::get(url).await?.error_for_status()?;
     let cb = response.content_length().map(|length| progress_wrapper(mp)(name.to_string(), length));
